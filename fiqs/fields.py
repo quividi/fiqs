@@ -292,7 +292,7 @@ class FieldWithChoices(Field):
     def __init__(self, field, choices=None):
         choices = choices or ()
         data = field.data.copy()
-        return super().__init__(
+        super().__init__(
             field.type,
             key=field.key,
             verbose_name=field.verbose_name,
@@ -312,7 +312,7 @@ class FieldWithRanges(Field):
         if ranges is not None:
             data["ranges"] = ranges
 
-        return super().__init__(
+        super().__init__(
             field.type,
             key=field.key,
             verbose_name=field.verbose_name,
@@ -329,7 +329,7 @@ class DataExtendedField(Field):
     def __init__(self, field, **kwargs):
         data = field.data.copy()
         data.update(**kwargs)
-        return super().__init__(
+        super().__init__(
             field.type,
             key=field.key,
             verbose_name=field.verbose_name,
@@ -346,7 +346,7 @@ class GroupedField(Field):
     def __init__(self, field, groups):
         self.groups = groups
 
-        return super().__init__(
+        super().__init__(
             field.type,
             key=field.key,
             verbose_name=field.verbose_name,
