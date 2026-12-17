@@ -251,7 +251,9 @@ def get_rounded_date_from_timedelta(d, delta):
     delta_seconds = int(delta.total_seconds())
 
     rounded_nb_seconds = (nb_seconds // delta_seconds) * delta_seconds
-    return datetime.fromtimestamp(rounded_nb_seconds, tz=timezone.utc).replace(tzinfo=None)
+    return datetime.fromtimestamp(rounded_nb_seconds, tz=timezone.utc).replace(
+        tzinfo=None
+    )
 
 
 class DateHistogram(Histogram):

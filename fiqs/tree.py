@@ -1,12 +1,14 @@
-RESERVED_KEYS = frozenset({
-    "key",
-    "key_as_string",
-    "doc_count",
-    "from",
-    "from_as_string",
-    "to",
-    "to_as_string",
-})
+RESERVED_KEYS = frozenset(
+    {
+        "key",
+        "key_as_string",
+        "doc_count",
+        "from",
+        "from_as_string",
+        "to",
+        "to_as_string",
+    }
+)
 
 
 class ResultTree:
@@ -17,7 +19,7 @@ class ResultTree:
             self.es_result = es_result._d_
         else:
             raise Exception(
-                "ResultTree expects a dict or " "an elasticsearch.dsl Response object"
+                "ResultTree expects a dict or an elasticsearch.dsl Response object"
             )
         # Single-bucket metric aggregations (fiqs.aggregations.BucketMetric) other
         # than reverse_nested ones: their sub-metrics become columns of the line

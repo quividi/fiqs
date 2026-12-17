@@ -337,10 +337,9 @@ class FQuery:
             prev_len = len(remaining)
             next_remaining = []
             for key, expr in remaining:
-                blocking = (
-                    {str(op) for op in expr.operands if str(op) in computed_key_set}
-                    - resolved
-                )
+                blocking = {
+                    str(op) for op in expr.operands if str(op) in computed_key_set
+                } - resolved
                 if not blocking:
                     order.append((key, expr))
                     resolved.add(key)
