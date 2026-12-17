@@ -13,3 +13,7 @@ coverage.xml
 junit.xml
 docs/_build/*
 prof/*
+# Local environment and assistant settings
+env.sh
+.mcp.json
+.claude/

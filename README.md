@@ -1,8 +1,6 @@
 fiqs
 ====
 
-[![Build Status](https://travis-ci.org/pmourlanne/fiqs.svg?branch=master)](https://travis-ci.org/pmourlanne/fiqs)
-
 fiqs is an opinionated high-level library whose goal is to help you write concise queries
 agains Elasticsearch and better consume the results. It is built on top of the awesome [Elasticsearch](<https://github.com/elastic/elasticsearch-py>) library.
 
@@ -29,39 +27,46 @@ Code example
 You define a model, matching what is in your Elasticsearch cluster:
 
 ```python
-    from fiqs import models
+from fiqs import models
 
-    class Sale(models.Model):
-        index = 'sale_data'
-        doc_type = 'sale'
 
-        id = fields.IntegerField()
-        shop_id = fields.IntegerField()
-        client_id = fields.KeywordField()
+class Sale(models.Model):
+    index = "sale_data"
+    doc_type = "sale"
 
-        timestamp = fields.DateField()
-        price = fields.IntegerField()
-        payment_type = fields.KeywordField(choices=['wire_transfer', 'cash', 'store_credit'])
+    id = fields.IntegerField()
+    shop_id = fields.IntegerField()
+    client_id = fields.KeywordField()
+
+    timestamp = fields.DateField()
+    price = fields.IntegerField()
+    payment_type = fields.KeywordField(
+        choices=["wire_transfer", "cash", "store_credit"]
+    )
 ```
 
 
 You can then write clean queries:
 
 ```python
-    from elasticsearch.dsl import Search
-    from fiqs.aggregations import Sum
-    from fiqs.query import FQuery
+from elasticsearch.dsl import Search
+from fiqs.aggregations import Sum
+from fiqs.query import FQuery
 
-    from .models import Sale
+from .models import Sale
 
-    search = Search(...)
-    metric = FQuery(search).values(
+search = Search(...)
+metric = (
+    FQuery(search)
+    .values(
         total_sales=Sum(Sale.price),
-    ).group_by(
+    )
+    .group_by(
         Sale.shop_id,
         Sale.client_id,
     )
-    result = metric.eval()
+)
+result = metric.eval()
 ```
 
 

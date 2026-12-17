@@ -1,0 +1,246 @@
+---
+name: Security scan
+# Pull requests: the required check security-scan, so a new finding blocks the merge.
+# Pushes to master and the weekly full scan: the archived evidence.
+on:
+  pull_request:
+  push:
+    branches:
+      - master
+  schedule:
+    - cron: 0 5 * * 1  # weekly full scan, the archived evidence
+  workflow_dispatch:
+permissions:
+  contents: read
+concurrency:
+  # A new push to a pull request replaces its running scan; master and scheduled runs all finish.
+  group: security-${{ github.event.pull_request.number || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+defaults:
+  run:
+    shell: bash  # -eo pipefail
+env:
+  SEMGREP_VERSION: 1.181.0
+  GITLEAKS_VERSION: 8.30.1
+  GITLEAKS_SHA256: 551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
+  PIP_AUDIT_VERSION: 2.10.1
+jobs:
+  scan:
+    name: security-scan  # the required check's name in the master ruleset
+    runs-on: ubuntu-26.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with:
+          fetch-depth: 0
+          filter: blob:none  # history without contents; blobs load on demand with the read-only token
+      - uses: astral-sh/setup-uv@1c37ad07a6a961277cf70c0d37d6f313000f5884  # v10.3.0
+      - name: Scope
+        id: scope
+        # A pull request or a push scans what it changed; the weekly and manual runs, or an unknown base
+        # (new branch, force-push), scan everything. Code scanners skip a change without code, and on a
+        # pull request pip-audit runs only when a lock file changed (new advisories: weekly scan, Dependabot).
+        run: |
+          case "$GITHUB_EVENT_NAME" in
+          push) base="${{ github.event.before }}" ;;
+          # The checkout is GitHub's merge of the pull request into its base: its first parent is that base
+          pull_request) base=$(git rev-parse -q --verify HEAD^1 || true) ;;
+          *) base="" ;;
+          esac
+          code=true deps=true
+          if [ -n "$base" ] && git cat-file -e "$base^{commit}" 2>/dev/null; then
+            echo "BASE=$base" >> "$GITHUB_ENV"
+            echo "base=$base" >> "$GITHUB_OUTPUT"
+            # Not piped into grep -q: under pipefail its early exit fails git diff with SIGPIPE
+            changed=$(git diff --name-only "$base" "$GITHUB_SHA")
+            grep -qE '\.py$|^uv\.lock$|^pyproject\.toml$|^\.pre-commit-config\.yaml$|^\.github/' <<< "$changed" || code=false
+            if [ "$GITHUB_EVENT_NAME" = pull_request ]; then
+              grep -qE '^uv\.lock$' <<< "$changed" || deps=false
+            fi
+          fi
+          [ "$code" = true ] || deps=false
+          echo "code=$code" >> "$GITHUB_OUTPUT"
+          echo "deps=$deps" >> "$GITHUB_OUTPUT"
+      - name: Gitleaks
+        id: gitleaks
+        # First, before other tools write caches into the workspace
+        run: |
+          cd "$RUNNER_TEMP"
+          curl -sSfLo gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v$GITLEAKS_VERSION/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "$GITLEAKS_SHA256  gitleaks.tgz" | sha256sum -c -
+          tar xzf gitleaks.tgz gitleaks
+          cd "$GITHUB_WORKSPACE"
+          if [ -n "${BASE:-}" ]; then
+            args=(git --log-opts="$BASE..$GITHUB_SHA")
+          else
+            # The checked-out files; the old history findings are triaged separately
+            args=(dir)
+          fi
+          "$RUNNER_TEMP/gitleaks" "${args[@]}" --redact --no-banner \
+            --report-format json --report-path "$RUNNER_TEMP/gitleaks.json" .
+      - name: Ruff (pre-commit hook rules)
+        id: ruff
+        if: ${{ !cancelled() && steps.scope.outputs.code == 'true' }}
+        # The hook's own definition and the ruff/prek versions from uv.lock, so CI cannot drift from the hook
+        run: |
+          locked() {
+            local v
+            v=$(sed -n "/^name = \"$1\"$/{n;s/^version = \"\(.*\)\"$/\1/p;q}" uv.lock)
+            [ -n "$v" ] || { echo "$1 not found in uv.lock" >&2; exit 1; }
+            echo "$v"
+          }
+          ruff_version=$(locked ruff)
+          prek_version=$(locked prek)
+          echo "version=$ruff_version" >> "$GITHUB_OUTPUT"
+          uv tool install "ruff==$ruff_version"
+          PATH="$(uv tool dir --bin):$PATH" uvx "prek@$prek_version" run ruff-check --all-files
+      - name: Semgrep
+        id: semgrep
+        if: ${{ !cancelled() && steps.scope.outputs.code == 'true' }}
+        run: >
+          uvx "semgrep@$SEMGREP_VERSION" scan --config p/python
+          --metrics=off --error --text --json-output="$RUNNER_TEMP/semgrep.json"
+          ${BASE:+--baseline-commit "$BASE"}
+      - name: pip-audit
+        id: pip_audit
+        if: ${{ !cancelled() && steps.scope.outputs.deps == 'true' }}
+        run: |
+          uv export --frozen --format requirements.txt --all-groups --no-emit-project --no-header \
+            > "$RUNNER_TEMP/requirements.txt"
+          uvx "pip-audit@$PIP_AUDIT_VERSION" -r "$RUNNER_TEMP/requirements.txt" \
+            --require-hashes --disable-pip --progress-spinner off \
+            --format json --output "$RUNNER_TEMP/pip-audit.json"
+      - name: Summary
+        if: ${{ !cancelled() }}
+        env:
+          EVENT: ${{ github.event_name }}
+          PR: ${{ github.event.pull_request.number }}
+          # On a pull request GITHUB_SHA is GitHub's temporary merge commit; the PR head is what gets reviewed
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+          BASE_SHA: ${{ steps.scope.outputs.base }}
+          CODE: ${{ steps.scope.outputs.code }}
+          DEPS: ${{ steps.scope.outputs.deps }}
+          SCOPE_OUTCOME: ${{ steps.scope.outcome }}
+          GITLEAKS_OUTCOME: ${{ steps.gitleaks.outcome }}
+          RUFF_OUTCOME: ${{ steps.ruff.outcome }}
+          RUFF_VERSION: ${{ steps.ruff.outputs.version }}
+          SEMGREP_OUTCOME: ${{ steps.semgrep.outcome }}
+          PIP_AUDIT_OUTCOME: ${{ steps.pip_audit.outcome }}
+        # One table for the run page, built from each step's outcome and report: the archived evidence.
+        # pip-audit findings also get a detail table, and each vulnerable package an error annotation.
+        shell: python3 {0}
+        run: |-
+          import json, os
+          env, tmp = os.environ, os.environ["RUNNER_TEMP"]
+          sha, base = env["HEAD_SHA"][:9], env["BASE_SHA"][:9]
+          def report(name):
+              try:
+                  with open(os.path.join(tmp, name)) as f:
+                      return json.load(f)
+              except (OSError, ValueError):
+                  return None
+          def result(outcome, ok, found, unchanged=None, details="see the log"):
+              if outcome == "success":
+                  return ok
+              if outcome == "skipped":
+                  if env["SCOPE_OUTCOME"] != "success":
+                      return "**not run** (scope step failed)"
+                  if env["CODE"] == "false":
+                      return "skipped (no code changes)"
+                  return f"skipped ({unchanged})" if unchanged and env["DEPS"] == "false" else "**not run**"
+              return f"**{found}** ({details})" if found else "**failed** (see the log)"
+          leaks = report("gitleaks.json")
+          semgrep = report("semgrep.json")
+          audit = report("pip-audit.json")
+          deps = audit["dependencies"] if audit else []
+          vulnerable = [d for d in deps if d.get("vulns")]
+          for d in vulnerable:
+              ids = ", ".join(v["id"] for v in d["vulns"])
+              print(f"::error title=pip-audit {d['name']} {d['version']}::{ids}")
+          rows = [
+              (
+                  f"Gitleaks {env['GITLEAKS_VERSION']}",
+                  f"commits {base}..{sha}" if base else "all checked-out files",
+                  result(env["GITLEAKS_OUTCOME"], "no leaks", leaks and f"{len(leaks)} leaks"),
+              ),
+              (
+                  " ".join(filter(None, ["Ruff", env["RUFF_VERSION"], "(hook rules)"])),
+                  "all files",
+                  result(env["RUFF_OUTCOME"], "passed", None),
+              ),
+              (
+                  f"Semgrep {env['SEMGREP_VERSION']} (p/python)",
+                  f"new since {base}" if base else "whole repo",
+                  result(
+                      env["SEMGREP_OUTCOME"],
+                      "no findings",
+                      semgrep and semgrep.get("results") and f"{len(semgrep['results'])} findings",
+                  ),
+              ),
+              (
+                  f"pip-audit {env['PIP_AUDIT_VERSION']}",
+                  f"uv.lock, {len(deps)} packages" if deps else "uv.lock",
+                  result(
+                      env["PIP_AUDIT_OUTCOME"],
+                      "no known vulnerabilities",
+                      vulnerable and f"{sum(len(d['vulns']) for d in vulnerable)} known vulnerabilities",
+                      unchanged="lock file unchanged",
+                      details="see below",
+                  ),
+              ),
+          ]
+          with open(env["GITHUB_STEP_SUMMARY"], "a") as f:
+              event = f"pull request #{env['PR']}" if env["PR"] else env["EVENT"]
+              f.write(f"### Security scan of `{sha}` ({event})\n\n")
+              f.write("| Check | Scope | Result |\n|---|---|---|\n")
+              for row in rows:
+                  f.write("| " + " | ".join(row) + " |\n")
+              if vulnerable:
+                  f.write("\n| Package | Version | Advisory | Fixed in |\n|---|---|---|---|\n")
+                  for d in vulnerable:
+                      for v in d["vulns"]:
+                          fixed = ", ".join(v.get("fix_versions") or []) or "no fix yet"
+                          f.write(f"| {d['name']} | {d['version']} | [{v['id']}](https://osv.dev/vulnerability/{v['id']}) | {fixed} |\n")
+  keepalive:
+    # GitHub disables a public repository's schedule after 60 days without commits; enabling the workflow
+    # through the API restarts that count, so the weekly scan keeps running while fiqs is quiet.
+    if: ${{ github.event_name == 'schedule' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 2
+    permissions:
+      actions: write
+    steps:
+      - name: Re-enable this workflow
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh api -X PUT "repos/$GITHUB_REPOSITORY/actions/workflows/security.yml/enable"
+  alert:
+    # A red or unfinished scan of master (push, weekly or manual run) emails the team; a pull request shows its
+    # result on the PR. A job of its own, so the scan's timeout or cancellation cannot skip it.
+    needs: scan
+    if: ${{ always() && needs.scan.result != 'success' && github.event_name != 'pull_request' }}
+    runs-on: ubuntu-26.04
+    timeout-minutes: 5
+    steps:
+      - name: Email web@quividi.com
+        env:
+          # A Mailgun sending key for the mg.quividi.com domain only
+          MAILGUN_KEY: ${{ secrets.MAILGUN_ALERT_KEY }}
+          RESULT: ${{ needs.scan.result }}
+        run: |-
+          if [ -z "$MAILGUN_KEY" ]; then
+            echo "::error::MAILGUN_ALERT_KEY is not set: no alert sent"
+            exit 1
+          fi
+          run_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+          what="$GITHUB_EVENT_NAME of $GITHUB_REF_NAME at ${GITHUB_SHA:0:9}"
+          text=$(printf '%s\n' \
+            "The security scan of $GITHUB_REPOSITORY ended $RESULT ($what)." "" \
+            "The run page's summary table shows which check failed: $run_url" "" \
+            "A finding is fixed, or justified next to the code (ISP 4.10.3).")
+          # The key goes in through stdin, not the command line
+          curl -sS --fail-with-body --retry 3 --retry-all-errors -K - \
+            https://api.mailgun.net/v3/mg.quividi.com/messages \
+            --form-string from="Security scan <vidicenter@quividi.com>" --form-string to=web@quividi.com \
+            --form-string subject="Security scan $RESULT: $GITHUB_REPOSITORY $GITHUB_REF_NAME ($GITHUB_EVENT_NAME)" \
+            --form-string text="$text" <<< "user = \"api:$MAILGUN_KEY\""
